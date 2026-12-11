@@ -120,14 +120,16 @@ def search_jobs(queries: list[str], location: str, api_key: str) -> list[dict[st
     jobs = []
     seen = set()
     for query in queries:
+        params = {
+            "engine": "google_jobs",
+            "q": query,
+            "api_key": api_key,
+        }
+        if location.strip():
+            params["location"] = location.strip()
         response = requests.get(
-            "https://www.searchapi.io/api/v1/search",
-            params={
-                "engine": "google_jobs",
-                "q": query,
-                "location": location,
-                "api_key": api_key,
-            },
+            "https://serpapi.com/search",
+            params=params,
             timeout=30,
         )
         if response.status_code == 401:
@@ -144,9 +146,28 @@ def search_jobs(queries: list[str], location: str, api_key: str) -> list[dict[st
                 "SerpApi rate limit reached (HTTP 429). Check your remaining searches and try again later."
             )
         if response.status_code >= 400:
+            try:
+                error_payload = response.json()
+            except ValueError:
+                error_payload = {}
+            error_detail = error_payload.get("error") if isinstance(error_payload, dict) else None
+            if error_detail:
+                error_detail = str(error_detail)
+                if api_key:
+                    error_detail = error_detail.replace(api_key, "[redacted]")
+                raise ValueError(
+                    f"SerpApi search failed (HTTP {response.status_code}): {error_detail}"
+                )
             raise ValueError(f"SerpApi search failed (HTTP {response.status_code}).")
         payload = response.json()
         if payload.get("error"):
+            search_information = payload.get("search_information")
+            if (
+                isinstance(search_information, dict)
+                and search_information.get("jobs_results_state") == "Fully empty"
+                and not payload.get("jobs_results")
+            ):
+                continue
             raise ValueError(f"SerpApi search failed: {payload['error']}")
         for raw in payload.get("jobs_results", []):
             job = normalize_job(raw)

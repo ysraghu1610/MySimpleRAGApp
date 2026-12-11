@@ -147,6 +147,8 @@ if profile:
                             client, OPENAI_MODEL, search_profile, ranked
                         )
                 st.session_state["searched_location"] = search_location.strip()
+            except requests.Timeout:
+                st.error("That search took longer than expected. Please try again in a moment.")
             except (OpenAIError, requests.RequestException, ValueError) as error:
                 st.error(f"Job search or ranking failed: {error}")
 

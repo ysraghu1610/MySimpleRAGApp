@@ -68,6 +68,62 @@ class RagHelpersTests(unittest.TestCase):
         self.assertIn("verify", str(error.exception).lower())
         self.assertNotIn("test-secret-key", str(error.exception))
 
+    @patch("rag.requests.get")
+    def test_search_jobs_uses_serpapi_endpoint_for_repeated_searches(self, mock_get):
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "jobs_results": [
+                {"title": "Engineer", "company_name": "Example Co", "location": "Remote"}
+            ]
+        }
+        mock_get.return_value = response
+
+        first_search = search_jobs(["Engineer"], "Remote", "test-key")
+        second_search = search_jobs(["Analyst"], "Toronto", "test-key")
+
+        self.assertEqual(len(first_search), 1)
+        self.assertEqual(len(second_search), 1)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertTrue(
+            all(call.args[0] == "https://serpapi.com/search" for call in mock_get.call_args_list)
+        )
+        self.assertTrue(
+            all(call.kwargs["params"]["engine"] == "google_jobs" for call in mock_get.call_args_list)
+        )
+
+    @patch("rag.requests.get")
+    def test_search_jobs_reports_bad_request_detail_without_exposing_api_key(self, mock_get):
+        response = Mock(status_code=400)
+        response.json.return_value = {"error": "Invalid key: test-secret-key"}
+        mock_get.return_value = response
+
+        with self.assertRaisesRegex(ValueError, r"HTTP 400\): Invalid key: \[redacted\]") as error:
+            search_jobs(["Engineer"], "", "test-secret-key")
+
+        self.assertNotIn("test-secret-key", str(error.exception))
+        self.assertNotIn("location", mock_get.call_args.kwargs["params"])
+
+    @patch("rag.requests.get")
+    def test_search_jobs_continues_after_google_returns_no_results(self, mock_get):
+        empty_response = Mock(status_code=200)
+        empty_response.json.return_value = {
+            "search_information": {"jobs_results_state": "Fully empty"},
+            "error": "Google hasn't returned any results for this query.",
+        }
+        results_response = Mock(status_code=200)
+        results_response.json.return_value = {
+            "jobs_results": [
+                {"title": "Engineer", "company_name": "Example Co", "location": "Bangalore"}
+            ]
+        }
+        mock_get.side_effect = [empty_response, results_response]
+
+        jobs = search_jobs(["very specific query", "broader query"], "Bangalore", "test-key")
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["title"], "Engineer")
+        self.assertEqual(mock_get.call_count, 2)
+
     def test_rank_jobs_combines_similarity_skills_and_location(self):
         profile = {"skills": ["python"], "location": "Remote"}
         jobs = [
