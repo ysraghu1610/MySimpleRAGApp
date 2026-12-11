@@ -121,7 +121,7 @@ def search_jobs(queries: list[str], location: str, api_key: str) -> list[dict[st
     seen = set()
     for query in queries:
         response = requests.get(
-            "https://serpapi.com/search.json",
+            "https://www.searchapi.io/api/v1/search",
             params={
                 "engine": "google_jobs",
                 "q": query,
