@@ -1,9 +1,41 @@
 import unittest
+from unittest.mock import Mock, patch
 
-from rag import build_search_queries, normalize_job, rank_jobs
+from rag import assess_resume_ats, build_search_queries, normalize_job, rank_jobs, search_jobs
 
 
 class RagHelpersTests(unittest.TestCase):
+    def test_assess_resume_ats_bounds_score_and_returns_explanations(self):
+        class FakeCompletions:
+            def create(self, **kwargs):
+                class Response:
+                    choices = [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "message": type(
+                                    "Message",
+                                    (),
+                                    {
+                                        "content": (
+                                            '{"ats_score":125,"strengths":["Clear work history"],'
+                                            '"improvements":["Add measurable accomplishments"]}'
+                                        )
+                                    },
+                                )()
+                            },
+                        )()
+                    ]
+                return Response()
+
+        client = type("Client", (), {"chat": type("Chat", (), {"completions": FakeCompletions()})})()
+        assessed = assess_resume_ats(client, "test-model", "Python SQL resume")
+
+        self.assertEqual(assessed["ats_score"], 100)
+        self.assertEqual(assessed["ats_strengths"], ["Clear work history"])
+        self.assertEqual(assessed["ats_improvements"], ["Add measurable accomplishments"])
+
     def test_build_search_queries_uses_roles_and_skills(self):
         profile = {
             "target_roles": ["Data Analyst", "BI Analyst"],
@@ -25,6 +57,16 @@ class RagHelpersTests(unittest.TestCase):
         )
         self.assertEqual(job["url"], "https://example.test/apply")
         self.assertEqual(job["source"], "Indeed")
+
+    @patch("rag.requests.get")
+    def test_search_jobs_reports_unauthorized_without_exposing_api_key(self, mock_get):
+        mock_get.return_value = Mock(status_code=401)
+
+        with self.assertRaisesRegex(ValueError, "SerpApi rejected the API key") as error:
+            search_jobs(["Engineer"], "Remote", "test-secret-key")
+
+        self.assertIn("verify", str(error.exception).lower())
+        self.assertNotIn("test-secret-key", str(error.exception))
 
     def test_rank_jobs_combines_similarity_skills_and_location(self):
         profile = {"skills": ["python"], "location": "Remote"}

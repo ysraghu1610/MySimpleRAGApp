@@ -7,7 +7,15 @@ from dotenv import load_dotenv
 from openai import OpenAI, OpenAIError
 from pypdf.errors import PdfReadError
 
-from rag import build_search_queries, explain_matches, extract_profile, extract_resume_text, rank_jobs, search_jobs
+from rag import (
+    build_search_queries,
+    explain_matches,
+    assess_resume_ats,
+    extract_profile,
+    extract_resume_text,
+    rank_jobs,
+    search_jobs,
+)
 
 load_dotenv()
 
@@ -31,9 +39,12 @@ if st.button("Analyze resume", type="primary", disabled=uploaded_file is None):
     else:
         try:
             resume_text = extract_resume_text(uploaded_file.name, uploaded_file.getvalue())
-            profile = extract_profile(OpenAI(api_key=openai_api_key.strip()), OPENAI_MODEL, resume_text)
+            client = OpenAI(api_key=openai_api_key.strip())
+            profile = extract_profile(client, OPENAI_MODEL, resume_text)
+            ats_assessment = assess_resume_ats(client, OPENAI_MODEL, resume_text)
             st.session_state["resume_profile"] = profile
             st.session_state["resume_text"] = resume_text
+            st.session_state["resume_ats_assessment"] = ats_assessment
             st.session_state.pop("ranked_jobs", None)
             st.session_state["search_location"] = profile.get("location", "")
             st.session_state["target_roles"] = ", ".join(profile.get("target_roles", []))
@@ -54,6 +65,29 @@ if profile:
     middle.write(", ".join(profile.get("skills", [])) or "None extracted")
     right.write("**Resume location**")
     right.write(profile.get("location") or "Not specified")
+
+    ats_assessment = st.session_state.get("resume_ats_assessment")
+    if not ats_assessment and st.session_state.get("resume_text") and openai_api_key.strip():
+        try:
+            with st.spinner("Assessing general ATS readiness..."):
+                ats_assessment = assess_resume_ats(
+                    OpenAI(api_key=openai_api_key.strip()),
+                    OPENAI_MODEL,
+                    st.session_state["resume_text"],
+                )
+            st.session_state["resume_ats_assessment"] = ats_assessment
+        except (OpenAIError, ValueError) as error:
+            st.error(f"ATS assessment failed: {error}")
+    if ats_assessment:
+        st.subheader("ATS resume score")
+        st.metric("Overall ATS readiness", f"{ats_assessment['ats_score']}%")
+        if ats_assessment["ats_strengths"]:
+            st.caption(f"Strengths: {'; '.join(ats_assessment['ats_strengths'])}")
+        if ats_assessment["ats_improvements"]:
+            st.caption(f"Suggested improvements: {'; '.join(ats_assessment['ats_improvements'])}")
+        st.caption("General resume-readiness estimate; not a score against a specific job or ATS vendor.")
+    elif not st.session_state.get("resume_text"):
+        st.info("Analyze a resume to get its general ATS-readiness score.")
 
     search_location = st.text_input(
         "Job search location (city, region, or remote)",
@@ -126,7 +160,8 @@ if ranked_jobs is not None:
     for job in ranked_jobs:
         with st.container(border=True):
             st.markdown(f"### {job['title']}")
-            st.write(f"**{job['company']}** · {job['location']} · {job['match_score']}% match")
+            st.write(f"**{job['company']}** · {job['location']}")
+            st.metric("Job match score", f"{job['match_score']}%")
             st.caption(f"Source: {job['source']}")
             st.write(job["match_reason"])
             if job.get("matching_skills"):

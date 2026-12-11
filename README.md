@@ -1,13 +1,14 @@
 # Resume-to-Jobs RAG
 
-A Streamlit MVP that extracts a candidate profile from a resume, retrieves current job listings, ranks them against the resume with OpenAI embeddings, and explains the strongest matches.
+A Streamlit MVP that extracts a candidate profile from a resume, retrieves current job listings, ranks them against the resume with OpenAI embeddings, performs an ATS-style assessment, and explains the strongest matches.
 
 ## How it works
 
 1. Extract text from a PDF, DOCX, or TXT resume and use OpenAI to produce a structured profile.
 2. Search Google Jobs through SerpApi using the candidate's target roles, skills, and chosen location.
 3. Retrieve and rank listings by semantic similarity, matching skills, location, and stated experience requirements when available.
-4. Use OpenAI to generate concise, resume-grounded match explanations for up to 10 results.
+4. Generate one general ATS-readiness score for the resume, with strengths and suggested improvements.
+5. Use OpenAI to generate concise, resume-grounded match explanations for up to 10 job results.
 
 Google Jobs aggregates listings from multiple providers. Naukri, Indeed, and LinkedIn results and direct application links depend on what Google Jobs returns for a given search; the app does not guarantee listings from every named board.
 

@@ -130,7 +130,21 @@ def search_jobs(queries: list[str], location: str, api_key: str) -> list[dict[st
             },
             timeout=30,
         )
-        response.raise_for_status()
+        if response.status_code == 401:
+            raise ValueError(
+                "SerpApi rejected the API key (HTTP 401). Verify that the key is active in your "
+                "SerpApi dashboard and re-enter it without extra spaces."
+            )
+        if response.status_code == 403:
+            raise ValueError(
+                "SerpApi denied this search (HTTP 403). Check your account access and plan limits."
+            )
+        if response.status_code == 429:
+            raise ValueError(
+                "SerpApi rate limit reached (HTTP 429). Check your remaining searches and try again later."
+            )
+        if response.status_code >= 400:
+            raise ValueError(f"SerpApi search failed (HTTP {response.status_code}).")
         payload = response.json()
         if payload.get("error"):
             raise ValueError(f"SerpApi search failed: {payload['error']}")
@@ -254,3 +268,48 @@ def explain_matches(client: Any, model: str, profile: dict[str, Any], jobs: list
             }
         )
     return enriched
+
+
+def assess_resume_ats(client: Any, model: str, resume_text: str) -> dict[str, Any]:
+    response = client.chat.completions.create(
+        model=model,
+        response_format={"type": "json_object"},
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Assess this resume's general ATS readiness without comparing it to a specific job. "
+                    "Consider parseable structure, clear section headings, contact details, skills, "
+                    "work history, and specific accomplishments. Do not infer missing information. "
+                    "Return a JSON object with ats_score (integer 0-100), strengths (array of short "
+                    "strings), and improvements (array of actionable short strings)."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps({"resume": resume_text[:6000]}),
+            },
+        ],
+    )
+    raw = response.choices[0].message.content
+    if not raw:
+        raise ValueError("OpenAI returned an empty ATS assessment.")
+    result = json.loads(raw)
+    if not isinstance(result, dict) or "ats_score" not in result:
+        raise ValueError("OpenAI returned an invalid ATS assessment.")
+    try:
+        ats_score = max(0, min(100, int(result["ats_score"])))
+    except (TypeError, ValueError) as error:
+        raise ValueError("OpenAI returned an invalid ATS score.") from error
+
+    def clean_items(key: str) -> list[str]:
+        values = result.get(key, [])
+        if not isinstance(values, list):
+            return []
+        return [str(value).strip() for value in values if str(value).strip()]
+
+    return {
+        "ats_score": ats_score,
+        "ats_strengths": clean_items("strengths"),
+        "ats_improvements": clean_items("improvements"),
+    }
