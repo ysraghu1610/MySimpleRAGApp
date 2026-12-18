@@ -1,6 +1,5 @@
 import os
 
-import requests
 import streamlit as st
 from docx.opc.exceptions import PackageNotFoundError
 from dotenv import load_dotenv
@@ -8,34 +7,57 @@ from openai import OpenAI, OpenAIError
 from pypdf.errors import PdfReadError
 
 from rag import (
-    build_search_queries,
-    explain_matches,
+    assess_interview_answer,
     assess_resume_ats,
     extract_profile,
     extract_resume_text,
-    rank_jobs,
-    search_jobs,
+    generate_interview_questions,
 )
 
 load_dotenv()
 
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 
-st.set_page_config(page_title="Resume Job Matcher", page_icon="💼", layout="wide")
-st.title("Resume-to-Jobs RAG")
-st.write("Upload a resume to find current job listings ranked by how well they match your experience.")
 
+def get_openai_api_key() -> str:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if api_key:
+        return api_key
+    try:
+        return str(st.secrets["OPENAI_API_KEY"]).strip()
+    except (KeyError, FileNotFoundError):
+        return ""
+
+
+st.set_page_config(page_title="Resume Analyzer", page_icon="📄", layout="wide")
+st.title("Resume Analyzer")
+st.write("Upload a resume to extract a candidate profile and assess its general ATS readiness.")
+
+server_api_key = get_openai_api_key()
 with st.sidebar:
-    st.subheader("API credentials")
-    openai_api_key = st.text_input("OpenAI API key", type="password")
-    serpapi_api_key = st.text_input("SerpApi key", type="password")
-    st.caption("Keys are held in this browser session only and are not written to .env or disk.")
+    st.subheader("OpenAI API key")
+    use_own_api_key = st.checkbox("Use my own OpenAI API key")
+    if use_own_api_key:
+        openai_api_key = st.text_input(
+            "Your OpenAI API key",
+            type="password",
+            key="own_openai_api_key",
+        ).strip()
+        st.caption("Used for this session's OpenAI requests and not saved to disk.")
+    else:
+        openai_api_key = server_api_key
+        if server_api_key:
+            st.caption("Using the app's configured API key.")
+        else:
+            st.caption("No app key is configured. Select the option above to enter your own.")
 
 uploaded_file = st.file_uploader("Resume", type=["pdf", "docx", "txt"])
 if st.button("Analyze resume", type="primary", disabled=uploaded_file is None):
     if not openai_api_key.strip():
-        st.error("Enter your OpenAI API key in the sidebar before analyzing a resume.")
+        st.error(
+            "Enter your own API key in the sidebar or configure OPENAI_API_KEY in the server "
+            "environment or Streamlit secrets."
+        )
     else:
         try:
             resume_text = extract_resume_text(uploaded_file.name, uploaded_file.getvalue())
@@ -45,10 +67,14 @@ if st.button("Analyze resume", type="primary", disabled=uploaded_file is None):
             st.session_state["resume_profile"] = profile
             st.session_state["resume_text"] = resume_text
             st.session_state["resume_ats_assessment"] = ats_assessment
-            st.session_state.pop("ranked_jobs", None)
-            st.session_state["search_location"] = profile.get("location", "")
-            st.session_state["target_roles"] = ", ".join(profile.get("target_roles", []))
-            st.success("Resume analyzed. Review the extracted profile, then search for matching jobs.")
+            for key in (
+                "interview_questions",
+                "interview_answers",
+                "interview_current_index",
+                "interview_difficulty",
+            ):
+                st.session_state.pop(key, None)
+            st.success("Resume analyzed. Review the extracted profile and ATS assessment.")
         except (ValueError, OSError, PackageNotFoundError, PdfReadError, OpenAIError) as error:
             st.error(f"Resume analysis failed: {error}")
 
@@ -89,93 +115,107 @@ if profile:
     elif not st.session_state.get("resume_text"):
         st.info("Analyze a resume to get its general ATS-readiness score.")
 
-    search_location = st.text_input(
-        "Job search location (city, region, or remote)",
-        key="search_location",
-        placeholder="e.g. Toronto, Canada",
+    st.subheader("Resume-based interview practice")
+    st.caption(
+        "Questions stay grounded in the uploaded resume; your focus notes only guide which "
+        "resume details to emphasize."
     )
-    target_roles = st.text_input(
-        "Target job titles (comma-separated)",
-        key="target_roles",
-        placeholder="e.g. Data Analyst, Business Intelligence Analyst",
+    question_count = st.number_input(
+        "Number of questions",
+        min_value=1,
+        max_value=10,
+        value=5,
+        step=1,
     )
-    if st.button("Search and rank jobs"):
-        if not openai_api_key.strip():
-            st.error("Enter your OpenAI API key in the sidebar before searching.")
-        elif not serpapi_api_key.strip():
-            st.error("Enter your SerpApi key in the sidebar before searching.")
-        elif not target_roles.strip() and not profile.get("skills"):
-            st.error("Add at least one target job title or resume skill.")
+    difficulty = st.select_slider(
+        "Difficulty",
+        options=["Easy", "Medium", "Hard"],
+        value="Medium",
+    )
+    additional_focus = st.text_area(
+        "Additional interview focus (optional)",
+        max_chars=1000,
+        placeholder="e.g. Focus on the project where I used Python and SQL.",
+        help="This can prioritize resume topics, but cannot add facts that are not in the resume.",
+    )
+    if st.button("Generate interview questions"):
+        if not openai_api_key:
+            st.error(
+                "Enter your own API key in the sidebar or configure OPENAI_API_KEY in the "
+                "server environment or Streamlit secrets."
+            )
         else:
-            search_profile = {
-                **profile,
-                "location": search_location.strip(),
-                "target_roles": [role.strip() for role in target_roles.split(",") if role.strip()],
-            }
-            st.session_state.pop("ranked_jobs", None)
             try:
-                client = OpenAI(api_key=openai_api_key.strip())
-                with st.spinner("Searching current listings and ranking matches..."):
-                    queries = build_search_queries(search_profile)
-                    jobs = search_jobs(queries, search_location.strip(), serpapi_api_key.strip())
-                    if not jobs:
-                        st.session_state["ranked_jobs"] = []
-                    else:
-                        profile_text = st.session_state["resume_text"][:6000]
-                        job_texts = [
-                            " ".join(
-                                [
-                                    job["title"],
-                                    job["company"],
-                                    job["location"],
-                                    job["description"][:6000],
-                                    job["details"],
-                                ]
-                            )
-                            for job in jobs
-                        ]
-                        embedding_response = client.embeddings.create(
-                            model=EMBEDDING_MODEL,
-                            input=[profile_text, *job_texts],
-                        )
-                        embeddings = [
-                            item.embedding
-                            for item in sorted(embedding_response.data, key=lambda item: item.index)
-                        ]
-                        ranked = rank_jobs(search_profile, jobs, embeddings)[:10]
-                        st.session_state["ranked_jobs"] = explain_matches(
-                            client, OPENAI_MODEL, search_profile, ranked
-                        )
-                st.session_state["searched_location"] = search_location.strip()
-            except requests.Timeout:
-                st.error("That search took longer than expected. Please try again in a moment.")
-            except (OpenAIError, requests.RequestException, ValueError) as error:
-                st.error(f"Job search or ranking failed: {error}")
+                with st.spinner("Preparing resume-based questions..."):
+                    questions = generate_interview_questions(
+                        OpenAI(api_key=openai_api_key),
+                        OPENAI_MODEL,
+                        st.session_state["resume_text"],
+                        int(question_count),
+                        difficulty,
+                        additional_focus.strip(),
+                    )
+                interview_attempt = st.session_state.get("interview_attempt", 0) + 1
+                st.session_state["interview_questions"] = questions
+                st.session_state["interview_answers"] = []
+                st.session_state["interview_current_index"] = 0
+                st.session_state["interview_difficulty"] = difficulty
+                st.session_state["interview_attempt"] = interview_attempt
+            except (OpenAIError, ValueError) as error:
+                st.error(f"Could not generate interview questions: {error}")
 
-ranked_jobs = st.session_state.get("ranked_jobs")
-if ranked_jobs is not None:
-    searched_location = st.session_state.get("searched_location")
-    location_label = f" near {searched_location}" if searched_location else ""
-    st.subheader(f"Top job matches{location_label}")
-    if not ranked_jobs:
-        st.info("No listings were returned. Try a broader target title or another location.")
-    for job in ranked_jobs:
-        with st.container(border=True):
-            st.markdown(f"### {job['title']}")
-            st.write(f"**{job['company']}** · {job['location']}")
-            st.metric("Job match score", f"{job['match_score']}%")
-            st.caption(f"Source: {job['source']}")
-            st.write(job["match_reason"])
-            if job.get("matching_skills"):
-                st.caption(f"Matching skills: {', '.join(job['matching_skills'])}")
-            if job.get("gaps"):
-                st.caption(f"Potential gaps to check: {', '.join(job['gaps'])}")
-            if job.get("details"):
-                st.caption(job["details"])
-            if job.get("url"):
-                st.link_button("View / apply", job["url"])
-            elif job.get("apply_options"):
-                for option in job["apply_options"]:
-                    st.link_button(option["title"] or "Apply", option["link"])
-            else:
-                st.caption("No application link was supplied for this listing.")
+    interview_questions = st.session_state.get("interview_questions", [])
+    interview_answers = st.session_state.get("interview_answers", [])
+    interview_attempt = st.session_state.get("interview_attempt", 0)
+    if interview_questions:
+        st.caption(f"Difficulty: {st.session_state.get('interview_difficulty', 'Medium')}")
+        for answer_index, answer_result in enumerate(interview_answers):
+            with st.expander(
+                f"Question {answer_index + 1} — rated {answer_result['rating']}/5",
+                expanded=answer_index == len(interview_answers) - 1,
+            ):
+                st.write(interview_questions[answer_index])
+                st.write("**Your answer**")
+                st.write(answer_result["answer"])
+                st.write(f"**Feedback:** {answer_result['feedback']}")
+                st.write(f"**What to improve:** {answer_result['improvement']}")
+
+        current_index = st.session_state.get("interview_current_index", 0)
+        if current_index < len(interview_questions):
+            st.markdown(f"**Question {current_index + 1} of {len(interview_questions)}**")
+            st.write(interview_questions[current_index])
+            with st.form(key=f"interview_answer_form_{interview_attempt}_{current_index}"):
+                answer_text = st.text_area(
+                    "Your answer",
+                    height=160,
+                    key=f"interview_answer_{interview_attempt}_{current_index}",
+                )
+                answer_submitted = st.form_submit_button("Submit answer")
+            if answer_submitted:
+                if not answer_text.strip():
+                    st.warning("Enter an answer before continuing.")
+                else:
+                    try:
+                        with st.spinner("Assessing your answer..."):
+                            assessment = assess_interview_answer(
+                                OpenAI(api_key=openai_api_key),
+                                OPENAI_MODEL,
+                                st.session_state["resume_text"],
+                                interview_questions[current_index],
+                                answer_text.strip(),
+                            )
+                        interview_answers.append(
+                            {
+                                "answer": answer_text.strip(),
+                                **assessment,
+                            }
+                        )
+                        st.session_state["interview_answers"] = interview_answers
+                        st.session_state["interview_current_index"] = current_index + 1
+                        st.rerun()
+                    except (OpenAIError, ValueError) as error:
+                        st.error(f"Could not assess your answer: {error}")
+        else:
+            average_rating = sum(item["rating"] for item in interview_answers) / len(interview_answers)
+            st.success("Interview practice complete.")
+            st.metric("Average rating", f"{average_rating:.1f}/5")

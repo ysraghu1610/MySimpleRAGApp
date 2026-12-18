@@ -1,7 +1,15 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from rag import assess_resume_ats, build_search_queries, normalize_job, rank_jobs, search_jobs
+from rag import (
+    assess_interview_answer,
+    assess_resume_ats,
+    build_search_queries,
+    generate_interview_questions,
+    normalize_job,
+    rank_jobs,
+    search_jobs,
+)
 
 
 class RagHelpersTests(unittest.TestCase):
@@ -35,6 +43,90 @@ class RagHelpersTests(unittest.TestCase):
         self.assertEqual(assessed["ats_score"], 100)
         self.assertEqual(assessed["ats_strengths"], ["Clear work history"])
         self.assertEqual(assessed["ats_improvements"], ["Add measurable accomplishments"])
+
+    def test_generate_interview_questions_uses_resume_and_requested_options(self):
+        client = Mock()
+        client.chat.completions.create.return_value.choices = [
+            Mock(
+                message=Mock(
+                    content='{"questions":["Describe your Python project.","How did you use SQL?"]}'
+                )
+            )
+        ]
+
+        questions = generate_interview_questions(
+            client,
+            "test-model",
+            "Built a Python project and used SQL.",
+            2,
+            "Hard",
+            "Focus on the Python project",
+        )
+
+        self.assertEqual(questions, ["Describe your Python project.", "How did you use SQL?"])
+        request = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["response_format"], {"type": "json_object"})
+        self.assertIn("Built a Python project and used SQL.", request["messages"][1]["content"])
+        self.assertIn('"question_count": 2', request["messages"][1]["content"])
+        self.assertIn('"difficulty": "Hard"', request["messages"][1]["content"])
+        self.assertIn('"additional_focus": "Focus on the Python project"', request["messages"][1]["content"])
+
+    def test_generate_interview_questions_rejects_count_over_10(self):
+        client = Mock()
+
+        with self.assertRaisesRegex(ValueError, "between 1 and 10"):
+            generate_interview_questions(client, "test-model", "resume", 11, "Easy")
+
+        client.chat.completions.create.assert_not_called()
+
+    def test_generate_interview_questions_rejects_wrong_number_of_questions(self):
+        client = Mock()
+        client.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content='{"questions":["Only one"]}'))
+        ]
+
+        with self.assertRaisesRegex(ValueError, "exactly 2"):
+            generate_interview_questions(client, "test-model", "resume", 2, "Easy")
+
+    def test_assess_interview_answer_returns_rating_and_feedback(self):
+        client = Mock()
+        client.chat.completions.create.return_value.choices = [
+            Mock(
+                message=Mock(
+                    content=(
+                        '{"rating":4,"feedback":"Clear example.",'
+                        '"improvement":"Explain the outcome."}'
+                    )
+                )
+            )
+        ]
+
+        assessment = assess_interview_answer(
+            client,
+            "test-model",
+            "Built a reporting dashboard.",
+            "Describe the dashboard.",
+            "I built a dashboard for reporting.",
+        )
+
+        self.assertEqual(
+            assessment,
+            {
+                "rating": 4,
+                "feedback": "Clear example.",
+                "improvement": "Explain the outcome.",
+            },
+        )
+        self.assertIn("Built a reporting dashboard.", client.chat.completions.create.call_args.kwargs["messages"][1]["content"])
+
+    def test_assess_interview_answer_rejects_rating_outside_one_to_five(self):
+        client = Mock()
+        client.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content='{"rating":6,"feedback":"Good answer."}'))
+        ]
+
+        with self.assertRaisesRegex(ValueError, "invalid interview rating"):
+            assess_interview_answer(client, "test-model", "resume", "question", "answer")
 
     def test_build_search_queries_uses_roles_and_skills(self):
         profile = {
